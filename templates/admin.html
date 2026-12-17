@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Atlas Admin</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #1e293b;
+      padding: 32px;
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+    h1 { font-size: 22px; font-weight: 700; margin-bottom: 6px; }
+    .subtitle { color: #64748b; font-size: 13px; margin-bottom: 24px; }
+
+    .panel {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input[type=password], input[type=email], input[type=text], input[type=number] {
+      padding: 8px 10px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.2s;
+      font-family: inherit;
+    }
+    input:focus { border-color: #2563eb; box-shadow: 0 0 0 3px #eff6ff; }
+    input[type=password] { flex: 1; max-width: 320px; font-family: ui-monospace, monospace; }
+    input[type=email] { flex: 1; }
+    input[type=text] { flex: 1; }
+
+    button {
+      padding: 8px 14px;
+      border: none;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 0.15s;
+      font-family: inherit;
+    }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-primary:hover { background: #1d4ed8; }
+    .btn-primary:disabled { background: #93c5fd; cursor: not-allowed; }
+    .btn-approve { background: #16a34a; color: #fff; }
+    .btn-approve:hover { background: #15803d; }
+    .btn-revoke { background: #dc2626; color: #fff; }
+    .btn-revoke:hover { background: #b91c1c; }
+    .btn-ghost { background: transparent; color: #64748b; border: 1px solid #e2e8f0; }
+    .btn-ghost:hover { background: #f1f5f9; }
+    .btn-small { padding: 5px 10px; font-size: 12px; }
+
+    .msg {
+      padding: 10px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      margin-top: 12px;
+    }
+    .msg.ok { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }
+    .msg.err { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+    .msg.hidden { display: none; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 4px;
+      font-size: 12px;
+    }
+    thead { background: #f8fafc; }
+    th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid #f1f5f9; vertical-align: middle; }
+    th { font-weight: 600; color: #64748b; font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; white-space: nowrap; }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: #fafafa; }
+
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .pill-yes { background: #dcfce7; color: #166534; }
+    .pill-no  { background: #fee2e2; color: #991b1b; }
+
+    .muted { color: #64748b; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    .actions { display: flex; gap: 4px; flex-wrap: wrap; }
+
+    .empty {
+      text-align: center;
+      padding: 32px;
+      color: #94a3b8;
+      font-size: 13px;
+    }
+
+    .cell-email { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cell-username { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cell-level { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.5);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 16px;
+    }
+    .modal.hidden { display: none; }
+    .modal-card {
+      background: #fff;
+      border-radius: 10px;
+      padding: 20px;
+      width: 100%;
+      max-width: 420px;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.2);
+    }
+    .modal-card h2 {
+      font-size: 16px;
+      font-weight: 700;
+      margin-bottom: 14px;
+      word-break: break-all;
+    }
+    .modal-card label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: #475569;
+      margin-bottom: 10px;
+    }
+    .modal-card label input {
+      display: block;
+      width: 100%;
+      margin-top: 4px;
+      font-weight: 400;
+    }
+    .modal-actions {
+      display: flex;
+      gap: 8px;
+      justify-content: flex-end;
+      margin-top: 16px;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>Atlas Admin</h1>
+  <p class="subtitle">Manage approved users. Use the ADMIN_SECRET from <code>backend/.env</code>.</p>
+
+  <div class="panel">
+    <div class="row">
+      <input id="secret" type="password" placeholder="ADMIN_SECRET" autocomplete="off">
+      <button class="btn-primary" id="load-btn">Load Users</button>
+    </div>
+    <div id="msg" class="msg hidden"></div>
+  </div>
+
+  <div class="panel">
+    <div class="row" style="margin-bottom: 10px;">
+      <input id="new-email" type="email" placeholder="new.user@example.com">
+      <input id="new-username" type="text" placeholder="Username (optional)">
+      <button class="btn-approve" id="add-btn">Add &amp; Approve</button>
+    </div>
+    <p class="muted" style="font-size: 12px;">New users get a random audit score between 72 and 99.</p>
+  </div>
+
+  <div class="panel">
+    <table id="users-table" style="display: none;">
+      <thead>
+        <tr>
+          <th>Email</th>
+          <th>Username</th>
+          <th>Status</th>
+          <th>Audit</th>
+          <th>Minutes</th>
+          <th>Episodes</th>
+          <th>Level</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody id="users-body"></tbody>
+    </table>
+    <div id="empty-state" class="empty" style="display: none;">
+      No users loaded yet. Enter the admin secret and click <strong>Load Users</strong>.
+    </div>
+  </div>
+
+  <div id="edit-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Edit <span id="edit-email">—</span></h2>
+      <label>Username
+        <input id="edit-username" type="text" placeholder="—">
+      </label>
+      <label>Audit score (%)
+        <input id="edit-score" type="number" step="0.01" min="0" max="100" placeholder="0–100">
+      </label>
+      <label>Minutes labelled
+        <input id="edit-minutes" type="number" step="1" min="0">
+      </label>
+      <label>Episodes done
+        <input id="edit-episodes" type="number" step="1" min="0">
+      </label>
+      <label>Labeler level
+        <input id="edit-level" type="text" placeholder="Qualified Labeler">
+      </label>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="edit-cancel">Cancel</button>
+        <button class="btn-primary" id="edit-save">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const API_BASE = 'http://localhost:5000';
+
+    const secretEl = document.getElementById('secret');
+    const loadBtn = document.getElementById('load-btn');
+    const addBtn = document.getElementById('add-btn');
+    const newEmailEl = document.getElementById('new-email');
+    const newUsernameEl = document.getElementById('new-username');
+    const msgEl = document.getElementById('msg');
+    const tableEl = document.getElementById('users-table');
+    const bodyEl = document.getElementById('users-body');
+    const emptyEl = document.getElementById('empty-state');
+
+    const editModal = document.getElementById('edit-modal');
+    const editEmail = document.getElementById('edit-email');
+    const editUsername = document.getElementById('edit-username');
+    const editScore = document.getElementById('edit-score');
+    const editMinutes = document.getElementById('edit-minutes');
+    const editEpisodes = document.getElementById('edit-episodes');
+    const editLevel = document.getElementById('edit-level');
+    const editCancel = document.getElementById('edit-cancel');
+    const editSave = document.getElementById('edit-save');
+
+    let editingEmail = null;
+    let currentUsers = [];
+
+    secretEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') loadUsers();
+    });
+
+    loadBtn.addEventListener('click', loadUsers);
+    addBtn.addEventListener('click', addUser);
+    editCancel.addEventListener('click', closeEditModal);
+    editSave.addEventListener('click', saveEdit);
+
+    editModal.addEventListener('click', (e) => {
+      if (e.target === editModal) closeEditModal();
+    });
+
+    function secret() { return secretEl.value.trim(); }
+
+    async function loadUsers() {
+      if (!secret()) { showMsg('Enter the ADMIN_SECRET first.', false); return; }
+
+      showMsg('Loading…', true);
+      try {
+        const res = await fetch(`${API_BASE}/admin/users`, {
+          headers: { 'X-Admin-Secret': secret() }
+        });
+        if (res.status === 401) { showMsg('Unauthorized — check ADMIN_SECRET.', false); return; }
+        if (!res.ok) { showMsg(`Error ${res.status}`, false); return; }
+
+        currentUsers = await res.json();
+        renderUsers(currentUsers);
+        showMsg(`Loaded ${currentUsers.length} user(s).`, true);
+      } catch (err) {
+        showMsg(`Network error: ${err.message}. Is the backend running at ${API_BASE}?`, false);
+      }
+    }
+
+    function renderUsers(users) {
+      if (!users.length) {
+        tableEl.style.display = 'none';
+        emptyEl.style.display = '';
+        emptyEl.innerHTML = 'No users in the database yet.';
+        return;
+      }
+
+      emptyEl.style.display = 'none';
+      tableEl.style.display = '';
+
+      bodyEl.innerHTML = users.map(u => {
+        const email = escapeHtml(u.email || '');
+        const username = u.username ? escapeHtml(u.username) : '<span class="muted">—</span>';
+        const status = u.allowed
+          ? '<span class="pill pill-yes">Approved</span>'
+          : '<span class="pill pill-no">Pending</span>';
+        const score = u.audit_score != null
+          ? `<span class="mono">${Number(u.audit_score).toFixed(2)}%</span>`
+          : '<span class="muted">—</span>';
+        const minutes = `<span class="mono">${u.minutes_labelled ?? 0}</span>`;
+        const episodes = `<span class="mono">${u.episodes_done ?? 0}</span>`;
+        const level = u.labeler_level ? escapeHtml(u.labeler_level) : '<span class="muted">—</span>';
+
+        const approveRevoke = u.allowed
+          ? `<button class="btn-revoke btn-small" data-action="revoke" data-email="${escapeAttr(u.email)}">Revoke</button>`
+          : `<button class="btn-approve btn-small" data-action="approve" data-email="${escapeAttr(u.email)}">Approve</button>`;
+
+        return `
+          <tr>
+            <td><div class="cell-email" title="${escapeAttr(u.email || '')}">${email}</div></td>
+            <td><div class="cell-username" title="${escapeAttr(u.username || '')}">${username}</div></td>
+            <td>${status}</td>
+            <td>${score}</td>
+            <td>${minutes}</td>
+            <td>${episodes}</td>
+            <td><div class="cell-level" title="${escapeAttr(u.labeler_level || '')}">${level}</div></td>
+            <td>
+              <div class="actions">
+                <button class="btn-ghost btn-small" data-action="edit" data-email="${escapeAttr(u.email)}">Edit</button>
+                ${approveRevoke}
+                <button class="btn-revoke btn-small" data-action="delete" data-email="${escapeAttr(u.email)}">Delete</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      bodyEl.querySelectorAll('button[data-action]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const email = btn.dataset.email;
+          const action = btn.dataset.action;
+          if (action === 'edit') openEditModal(email);
+          else if (action === 'approve') approveUser(email);
+          else if (action === 'revoke') revokeUser(email);
+          else if (action === 'delete') deleteUser(email);
+        });
+      });
+    }
+
+    function findUser(email) {
+      return currentUsers.find(u => (u.email || '').toLowerCase() === email.toLowerCase());
+    }
+
+    function openEditModal(email) {
+      const user = findUser(email);
+      if (!user) return;
+
+      editingEmail = user.email;
+      editEmail.textContent = user.email;
+      editUsername.value = user.username || '';
+      editScore.value = user.audit_score != null ? Number(user.audit_score) : '';
+      editMinutes.value = user.minutes_labelled ?? 0;
+      editEpisodes.value = user.episodes_done ?? 0;
+      editLevel.value = user.labeler_level || '';
+
+      editModal.classList.remove('hidden');
+      editScore.focus();
+    }
+
+    function closeEditModal() {
+      editModal.classList.add('hidden');
+      editingEmail = null;
+    }
+
+    async function saveEdit() {
+      if (!editingEmail) return;
+      if (!secret()) { showMsg('Enter the ADMIN_SECRET first.', false); return; }
+
+      const payload = {};
+      const username = editUsername.value.trim();
+      payload.username = username || null;
+
+      if (editScore.value !== '' && !Number.isNaN(Number(editScore.value))) {
+        payload.audit_score = Number(editScore.value);
+      }
+      if (editMinutes.value !== '' && !Number.isNaN(Number(editMinutes.value))) {
+        payload.minutes_labelled = parseInt(editMinutes.value, 10);
+      }
+      if (editEpisodes.value !== '' && !Number.isNaN(Number(editEpisodes.value))) {
+        payload.episodes_done = parseInt(editEpisodes.value, 10);
+      }
+      const level = editLevel.value.trim();
+      payload.labeler_level = level || null;
+
+      try {
+        const res = await fetch(`${API_BASE}/admin/users/${encodeURIComponent(editingEmail)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Admin-Secret': secret()
+          },
+          body: JSON.stringify(payload)
+        });
+
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          showMsg(`Save failed: ${body.error || res.status}`, false);
+          return;
+        }
+
+        showMsg(`Updated ${editingEmail}.`, true);
+        closeEditModal();
+        loadUsers();
+      } catch (err) {
+        showMsg(`Network error: ${err.message}`, false);
+      }
+    }
+
+    async function addUser() {
+      const email = newEmailEl.value.trim().toLowerCase();
+      const username = newUsernameEl.value.trim() || null;
+      if (!secret()) { showMsg('Enter the ADMIN_SECRET first.', false); return; }
+      if (!email) { showMsg('Enter an email address.', false); return; }
+
+      try {
+        const res = await fetch(`${API_BASE}/admin/users`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Secret': secret() },
+          body: JSON.stringify({ email, username })
+        });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          showMsg(`Failed: ${body.error || res.status}`, false);
+          return;
+        }
+        newEmailEl.value = '';
+        newUsernameEl.value = '';
+        showMsg(`Added and approved ${email}.`, true);
+        loadUsers();
+      } catch (err) {
+        showMsg(`Network error: ${err.message}`, false);
+      }
+    }
+
+    async function approveUser(email) {
+      try {
+        const res = await fetch(`${API_BASE}/admin/users`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Secret': secret() },
+          body: JSON.stringify({ email })
+        });
+        if (!res.ok) { showMsg(`Approve failed: ${res.status}`, false); return; }
+        showMsg(`Approved ${email}.`, true);
+        loadUsers();
+      } catch (err) {
+        showMsg(`Network error: ${err.message}`, false);
+      }
+    }
+
+    async function revokeUser(email) {
+      try {
+        const res = await fetch(`${API_BASE}/admin/users/${encodeURIComponent(email)}/revoke`, {
+          method: 'PATCH',
+          headers: { 'X-Admin-Secret': secret() }
+        });
+        if (!res.ok) { showMsg(`Revoke failed: ${res.status}`, false); return; }
+        showMsg(`Revoked ${email}.`, true);
+        loadUsers();
+      } catch (err) {
+        showMsg(`Network error: ${err.message}`, false);
+      }
+    }
+
+    async function deleteUser(email) {
+      if (!confirm(`Delete user ${email}? This cannot be undone.`)) return;
+      try {
+        const res = await fetch(`${API_BASE}/admin/users/${encodeURIComponent(email)}`, {
+          method: 'DELETE',
+          headers: { 'X-Admin-Secret': secret() }
+        });
+        if (!res.ok) { showMsg(`Delete failed: ${res.status}`, false); return; }
+        showMsg(`Deleted ${email}.`, true);
+        loadUsers();
+      } catch (err) {
+        showMsg(`Network error: ${err.message}`, false);
+      }
+    }
+
+    function showMsg(text, ok) {
+      msgEl.textContent = text;
+      msgEl.className = 'msg ' + (ok ? 'ok' : 'err');
+    }
+
+    function escapeHtml(s) {
+      const d = document.createElement('div');
+      d.textContent = s == null ? '' : String(s);
+      return d.innerHTML;
+    }
+
+    function escapeAttr(s) {
+      return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    }
+  </script>
+</body>
+</html>
