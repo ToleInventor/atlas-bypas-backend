@@ -1048,9 +1048,9 @@ TEMP_VIDEO_HOSTS = {"data.d4c34c391ad9a7ec3fa69a4612316349.r2.cloudflarestorage.
 TEMP_VIDEO_MAX_BYTES = 1024 * 1024 * 1024
 
 
-def _safe_video_component(value):
+def _safe_video_component(value, max_length=120):
     value = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "")).strip("._-")
-    return value[:120] or "unknown"
+    return value[:max_length] or "unknown"
 
 
 class _NoVideoRedirect(HTTPRedirectHandler):
@@ -1076,8 +1076,12 @@ def admin_flr_import_video():
         return jsonify({"error": "JSON object payload required"}), 400
 
     video_url = str(body.get("video_url") or "")
-    batch_code = _safe_video_component(body.get("batch_code"))
-    source_key = _safe_video_component(body.get("source_key"))
+    batch_code = _safe_video_component(body.get("batch_code"), 55)
+    source_key = _safe_video_component(body.get("source_key"), 90)
+    source_episode_id = _safe_video_component(
+        body.get("source_episode_id") or body.get("episode_key") or body.get("video_object_key") or source_key,
+        48,
+    )
     parsed = urlsplit(video_url)
     if (parsed.scheme != "https" or parsed.hostname not in TEMP_VIDEO_HOSTS
             or parsed.username or parsed.password or parsed.port not in (None, 443)):
@@ -1087,7 +1091,9 @@ def admin_flr_import_video():
         return jsonify({"error": "unsupported video file type"}), 400
 
     TEMP_VIDEO_DIR.mkdir(parents=True, exist_ok=True)
-    filename = f"{batch_code}__{source_key}{suffix}"
+    video_object_key = str(body.get("video_object_key") or parsed.path)
+    asset_hash = hashlib.sha256(video_object_key.encode("utf-8")).hexdigest()[:12]
+    filename = f"{batch_code}__{source_key}__{source_episode_id}__{asset_hash}{suffix}"
     target = TEMP_VIDEO_DIR / filename
     if target.exists():
         return jsonify({"ok": True, "already_exists": True, "filename": filename,
@@ -1136,8 +1142,17 @@ def admin_flr_import_video():
         metadata = {
             "batch_code": str(body.get("batch_code") or ""),
             "source_key": str(body.get("source_key") or ""),
+            "source_task_key": str(body.get("source_task_key") or body.get("source_key") or ""),
+            "episode_key": str(body.get("episode_key") or ""),
             "source_episode_id": body.get("source_episode_id"),
-            "video_object_key": body.get("video_object_key"),
+            "video_object_key": body.get("video_object_key") or parsed.path,
+            "description": body.get("description") or "",
+            "pay_cents": body.get("pay_cents"),
+            "duration_ms": body.get("duration_ms"),
+            "segment_count": body.get("segment_count"),
+            "segments": body.get("segments") if isinstance(body.get("segments"), list) else [],
+            "page_url": body.get("page_url") or "",
+            "captured_at": body.get("captured_at") or "",
             "filename": filename,
             "content_type": content_type or "application/octet-stream",
             "bytes": byte_count,
