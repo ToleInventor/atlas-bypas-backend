@@ -159,9 +159,12 @@ ENV/
 env.bak/
 venv.bak/
 
+<<<<<<< HEAD
 #build cache
 __pycache__
 
+=======
+>>>>>>> 9826c68a7970ad8b02babf8a6f8650aa8c03afaa
 # Conda environments
 conda-meta/
 
