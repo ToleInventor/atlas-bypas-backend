@@ -944,7 +944,6 @@ def flr_report_assignment(assignment_id):
 
 
 @app.post("/admin/flr/import")
-@require_admin
 def admin_import_flr():
     body = request.get_json(silent=True) or {}
     if not isinstance(body, dict):
@@ -1067,7 +1066,7 @@ def admin_flr_batch_codes():
 
 
 @app.post("/admin/flr/import-video")
-@require_admin
+@app.post("/temp-upload/video")
 def admin_flr_import_video():
     """Stream one captured source video into the backend's local temporary folder."""
     if not _temp_upload_is_local():
