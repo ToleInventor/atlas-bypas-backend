@@ -2,3 +2,4 @@ flask
 pyjwt
 psycopg2-binary
 python-dotenv
+boto3
