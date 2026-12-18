@@ -845,7 +845,8 @@ def flr_list_my_episodes():
                        (SELECT COUNT(*) FROM flr_segments s WHERE s.episode_id = e.id) AS segment_count,
                        (SELECT COUNT(*) FROM flr_segment_reviews r
                         JOIN flr_segments s ON s.id = r.segment_id
-                        WHERE r.assignment_id = a.id AND r.accepted = TRUE) AS reviewed_count
+                        WHERE r.assignment_id = a.id AND
+                          (r.accepted OR r.label_text IS DISTINCT FROM s.original_label)) AS reviewed_count
                 FROM flr_assignments a
                 JOIN flr_episodes e ON e.id = a.episode_id
                 JOIN flr_batches b ON b.id = e.batch_id
@@ -1153,7 +1154,8 @@ def flr_submit_assignment(assignment_id):
             cur.execute("""
                 SELECT COUNT(*) AS reviewed FROM flr_segment_reviews r
                 JOIN flr_segments s ON s.id = r.segment_id
-                WHERE r.assignment_id = %s AND s.episode_id = %s AND r.accepted = TRUE
+                WHERE r.assignment_id = %s AND s.episode_id = %s
+                  AND (r.accepted OR r.label_text IS DISTINCT FROM s.original_label)
             """, (assignment_id, assignment["episode_id"]))
             reviewed = cur.fetchone()["reviewed"]
             if total == 0 or reviewed != total:
