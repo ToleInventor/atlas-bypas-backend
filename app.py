@@ -114,11 +114,6 @@ def init_db():
             cur.execute("CREATE INDEX IF NOT EXISTS users_email_idx ON users (email)")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS seconds_labelled BIGINT NOT NULL DEFAULT 0")
             cur.execute("""
-                UPDATE users
-                SET seconds_labelled = COALESCE(minutes_labelled, 0)::BIGINT * 60
-                WHERE seconds_labelled = 0 AND COALESCE(minutes_labelled, 0) > 0
-            """)
-            cur.execute("""
                 CREATE TABLE IF NOT EXISTS flr_batches (
                     id BIGSERIAL PRIMARY KEY,
                     batch_code VARCHAR(120) NOT NULL UNIQUE,
@@ -267,6 +262,24 @@ def init_db():
                     paid_at TIMESTAMPTZ
                 )
             """)
+            # Backfill once from submitted video durations. Assignment working time
+            # remains available separately in elapsed_seconds.
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS submitted_video_ms BIGINT")
+            cur.execute("""
+                WITH totals AS (
+                    SELECT a.user_id, SUM(e.duration_ms::BIGINT) AS ms
+                    FROM flr_assignments a JOIN flr_episodes e ON e.id = a.episode_id
+                    WHERE a.status = 'submitted' GROUP BY a.user_id
+                )
+                UPDATE users u SET submitted_video_ms = COALESCE(t.ms, 0),
+                    seconds_labelled = COALESCE(t.ms, 0) / 1000,
+                    minutes_labelled = (COALESCE(t.ms, 0) / 60000)::INTEGER
+                FROM (SELECT u2.id, totals.ms FROM users u2
+                      LEFT JOIN totals ON totals.user_id = u2.id) t
+                WHERE u.id = t.id AND u.submitted_video_ms IS NULL
+            """)
+            cur.execute("ALTER TABLE users ALTER COLUMN submitted_video_ms SET DEFAULT 0")
+            cur.execute("ALTER TABLE users ALTER COLUMN submitted_video_ms SET NOT NULL")
         conn.commit()
     finally:
         release_db(conn)
@@ -599,6 +612,11 @@ def admin_update_user(email):
     for key, value in updates.items():
         set_clauses.append(f"{key} = %s")
         params.append(value)
+    if "minutes_labelled" in updates:
+        if updates["minutes_labelled"] < 0:
+            return jsonify({"error": "minutes_labelled must be nonnegative"}), 400
+        set_clauses.extend(["submitted_video_ms = %s", "seconds_labelled = %s"])
+        params.extend([updates["minutes_labelled"] * 60000, updates["minutes_labelled"] * 60])
     params.append(email)
 
     conn = get_db()
@@ -827,7 +845,8 @@ def flr_list_my_episodes():
                        (SELECT COUNT(*) FROM flr_segments s WHERE s.episode_id = e.id) AS segment_count,
                        (SELECT COUNT(*) FROM flr_segment_reviews r
                         JOIN flr_segments s ON s.id = r.segment_id
-                        WHERE r.assignment_id = a.id AND r.accepted = TRUE) AS reviewed_count
+                        WHERE r.assignment_id = a.id AND
+                          (r.accepted OR r.label_text IS DISTINCT FROM s.original_label)) AS reviewed_count
                 FROM flr_assignments a
                 JOIN flr_episodes e ON e.id = a.episode_id
                 JOIN flr_batches b ON b.id = e.batch_id
@@ -1082,6 +1101,36 @@ def flr_release_assignment(assignment_id):
     return jsonify({"ok": True, "release_remaining": max(0, 1 - used)})
 
 
+@app.get("/api/flr/payments/current")
+@require_scoped_auth
+def flr_current_payments():
+    now = datetime.now(timezone.utc)
+    start = now.replace(day=1 if now.day <= 15 else 16, hour=0, minute=0, second=0, microsecond=0)
+    if start.day == 1:
+        end = start.replace(day=16)
+    elif start.month == 12:
+        end = start.replace(year=start.year + 1, month=1, day=1)
+    else:
+        end = start.replace(month=start.month + 1, day=1)
+    with db_transaction() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT p.id, p.amount_cents, p.status, p.created_at
+                FROM flr_payouts p
+                WHERE p.user_id = %s AND p.created_at >= %s AND p.created_at < %s
+                  AND p.status = 'pending'
+                ORDER BY p.created_at DESC, p.id DESC
+            """, (request.scoped_user["id"], start, end))
+            entries = [dict(row) for row in cur.fetchall()]
+    for entry in entries:
+        entry["created_at"] = entry["created_at"].isoformat()
+    return jsonify({
+        "start": start.isoformat(), "end": end.isoformat(),
+        "amount_cents": sum(e["amount_cents"] for e in entries),
+        "entries": entries
+    })
+
+
 @app.post("/api/flr/assignments/<int:assignment_id>/submit")
 @require_scoped_auth
 def flr_submit_assignment(assignment_id):
@@ -1105,7 +1154,8 @@ def flr_submit_assignment(assignment_id):
             cur.execute("""
                 SELECT COUNT(*) AS reviewed FROM flr_segment_reviews r
                 JOIN flr_segments s ON s.id = r.segment_id
-                WHERE r.assignment_id = %s AND s.episode_id = %s AND r.accepted = TRUE
+                WHERE r.assignment_id = %s AND s.episode_id = %s
+                  AND (r.accepted OR r.label_text IS DISTINCT FROM s.original_label)
             """, (assignment_id, assignment["episode_id"]))
             reviewed = cur.fetchone()["reviewed"]
             if total == 0 or reviewed != total:
@@ -1128,10 +1178,11 @@ def flr_submit_assignment(assignment_id):
             cur.execute("""
                 UPDATE users
                 SET episodes_done = COALESCE(episodes_done, 0) + 1,
-                    seconds_labelled = COALESCE(seconds_labelled, 0) + %s,
-                    minutes_labelled = FLOOR((COALESCE(seconds_labelled, 0) + %s) / 60.0)::INTEGER
+                    submitted_video_ms = submitted_video_ms + %s,
+                    seconds_labelled = (submitted_video_ms + %s) / 1000,
+                    minutes_labelled = ((submitted_video_ms + %s) / 60000)::INTEGER
                 WHERE id = %s
-            """, (elapsed, elapsed, user_id))
+            """, (assignment["duration_ms"], assignment["duration_ms"], assignment["duration_ms"], user_id))
     return jsonify({"ok": True, "status": "submitted", "pay_cents": assignment["pay_cents"], "reviewed": total})
 
 
