@@ -18,6 +18,7 @@ from flask import Flask, jsonify, request, render_template
 from psycopg2 import pool as pg_pool
 from psycopg2.extras import RealDictCursor, execute_values
 
+from b2_storage import signed_url, put_file, client as b2_client
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -40,6 +41,31 @@ db_pool = pg_pool.SimpleConnectionPool(
     dsn=DATABASE_URL,
     cursor_factory=RealDictCursor,
 )
+
+
+@app.after_request
+def sign_private_video_urls(response):
+    if not response.is_json:
+        return response
+    data = response.get_json(silent=True)
+    changed = False
+    def resolve(value):
+        nonlocal changed
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in ("original_url", "preview_url") and isinstance(item, str) and item.startswith("b2:"):
+                    value[key] = signed_url(item[3:])
+                    changed = True
+                else:
+                    resolve(item)
+        elif isinstance(value, list):
+            for item in value:
+                resolve(item)
+    resolve(data)
+    if changed:
+        response.set_data(app.json.dumps(data))
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 def get_db():
@@ -1132,6 +1158,8 @@ def flr_report_assignment(assignment_id):
 
 @app.post("/admin/flr/import")
 def admin_import_flr():
+    if not _temp_upload_is_local() and request.headers.get("X-Admin-Secret", "") != ADMIN_SECRET:
+        return jsonify({"error": "unauthorized"}), 401
     body = request.get_json(silent=True) or {}
     if not isinstance(body, dict):
         return jsonify({"error": "request body must be an object"}), 400
@@ -1182,7 +1210,10 @@ def admin_import_flr():
                             continue
                         cur.execute("""
                             UPDATE flr_episodes
-                            SET description = %s, preview_url = %s, original_url = %s, duration_ms = %s
+                            SET description = %s,
+                                preview_url = CASE WHEN original_url LIKE 'b2:%%' THEN preview_url ELSE %s END,
+                                original_url = CASE WHEN original_url LIKE 'b2:%%' THEN original_url ELSE %s END,
+                                duration_ms = %s
                             WHERE id = %s RETURNING id
                         """, (item.get("description"), item.get("preview_url"), item.get("original_url"), max(0, int(item.get("duration_ms") or 0)), existing["id"]))
                         episode_id = cur.fetchone()["id"]
@@ -1255,7 +1286,7 @@ def admin_flr_batch_codes():
 @app.post("/admin/flr/import-video")
 @app.post("/temp-upload/video")
 def admin_flr_import_video():
-    """Stream one captured source video into the backend's local temporary folder."""
+    """Capture a source video and upload it to private B2 storage."""
     if not _temp_upload_is_local():
         return jsonify({"error": "video saving is only available locally"}), 403
     body = request.get_json(silent=True)
@@ -1277,16 +1308,43 @@ def admin_flr_import_video():
     if suffix not in {".mp4", ".m4v", ".mov", ".webm"}:
         return jsonify({"error": "unsupported video file type"}), 400
 
-    TEMP_VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     video_object_key = str(body.get("video_object_key") or parsed.path)
     asset_hash = hashlib.sha256(video_object_key.encode("utf-8")).hexdigest()[:12]
     filename = f"{batch_code}__{source_key}__{source_episode_id}__{asset_hash}{suffix}"
-    target = TEMP_VIDEO_DIR / filename
-    if target.exists():
-        return jsonify({"ok": True, "already_exists": True, "filename": filename,
-                        "relative_path": str(target.relative_to(Path(__file__).resolve().parent)),
-                        "bytes": target.stat().st_size}), 200
+    object_key = "videos/" + filename
+    episode_key = str(body.get("episode_key") or "")
+    if not episode_key:
+        return jsonify({"error": "episode_key is required"}), 400
+    try:
+        storage, bucket = b2_client(True)
+    except Exception:
+        return jsonify({"error": "Configure the scrapper B2 environment first"}), 503
 
+    def link_episode():
+        with db_transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE flr_episodes e SET original_url = %s, preview_url = NULL
+                    FROM flr_batches b WHERE e.batch_id = b.id
+                    AND b.batch_code = %s AND e.source_key = %s
+                """, ("b2:" + object_key, str(body.get("batch_code") or ""), episode_key))
+                if cur.rowcount != 1:
+                    raise ValueError("Import the episode before uploading its video")
+
+    from botocore.exceptions import ClientError
+    try:
+        existing = storage.head_object(Bucket=bucket, Key=object_key)
+    except ClientError as err:
+        if err.response.get("ResponseMetadata", {}).get("HTTPStatusCode") != 404:
+            return jsonify({"error": "B2 object lookup failed"}), 502
+    else:
+        try:
+            link_episode()
+        except ValueError as err:
+            return jsonify({"error": str(err)}), 409
+        return jsonify({"ok": True, "already_exists": True, "filename": filename,
+                        "object_key": object_key, "bytes": existing["ContentLength"]})
+    TEMP_VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     temp_path = None
     digest = hashlib.sha256()
     byte_count = 0
@@ -1318,41 +1376,20 @@ def admin_flr_import_video():
                     output.write(chunk)
         if byte_count == 0:
             raise ValueError("source video was empty")
-        try:
-            os.link(temp_path, target)
-        except FileExistsError:
-            temp_path.unlink(missing_ok=True)
-            return jsonify({"ok": True, "already_exists": True, "filename": filename,
-                            "relative_path": str(target.relative_to(Path(__file__).resolve().parent)),
-                            "bytes": target.stat().st_size}), 200
-        temp_path.unlink(missing_ok=True)
+        put_file(temp_path, object_key, content_type or "application/octet-stream")
         metadata = {
-            "batch_code": str(body.get("batch_code") or ""),
-            "source_key": str(body.get("source_key") or ""),
-            "source_task_key": str(body.get("source_task_key") or body.get("source_key") or ""),
-            "episode_key": str(body.get("episode_key") or ""),
-            "source_episode_id": body.get("source_episode_id"),
-            "video_object_key": body.get("video_object_key") or parsed.path,
-            "description": body.get("description") or "",
-            "pay_cents": body.get("pay_cents"),
-            "duration_ms": body.get("duration_ms"),
-            "segment_count": body.get("segment_count"),
-            "segments": body.get("segments") if isinstance(body.get("segments"), list) else [],
-            "page_url": body.get("page_url") or "",
-            "captured_at": body.get("captured_at") or "",
-            "filename": filename,
-            "content_type": content_type or "application/octet-stream",
-            "bytes": byte_count,
-            "sha256": digest.hexdigest(),
-            "saved_at": datetime.now(timezone.utc).isoformat(),
+            k: body.get(k) for k in ("batch_code", "source_key", "source_task_key",
+                "episode_key", "source_episode_id", "video_object_key", "description",
+                "pay_cents", "duration_ms", "segment_count", "segments", "page_url", "captured_at")
         }
-        sidecar = target.with_suffix(target.suffix + ".json")
-        sidecar_tmp = sidecar.with_suffix(sidecar.suffix + ".part")
-        sidecar_tmp.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(sidecar_tmp, sidecar)
+        metadata.update(filename=filename, content_type=content_type, bytes=byte_count,
+                        sha256=digest.hexdigest(), saved_at=datetime.now(timezone.utc).isoformat())
+        storage.put_object(Bucket=bucket, Key=object_key + ".json",
+            Body=json.dumps(metadata, ensure_ascii=False).encode("utf-8"), ContentType="application/json")
+        link_episode()
+        temp_path.unlink(missing_ok=True)
         return jsonify({"ok": True, "already_exists": False, "filename": filename,
-                        "relative_path": str(target.relative_to(Path(__file__).resolve().parent)),
-                        "bytes": byte_count, "sha256": digest.hexdigest()}), 201
+                        "object_key": object_key, "bytes": byte_count, "sha256": digest.hexdigest()}), 201
     except ValueError as err:
         if temp_path:
             temp_path.unlink(missing_ok=True)
