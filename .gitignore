@@ -228,3 +228,5 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 temp_uploads/
+
+review_backups/
