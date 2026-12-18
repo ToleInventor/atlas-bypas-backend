@@ -16,7 +16,7 @@ from contextlib import contextmanager
 import jwt
 from flask import Flask, jsonify, request, render_template
 from psycopg2 import pool as pg_pool
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import RealDictCursor, execute_values
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -136,12 +136,52 @@ def init_db():
                     released_at TIMESTAMPTZ
                 )
             """)
+            cur.execute("ALTER TABLE flr_assignments ADD COLUMN IF NOT EXISTS last_interaction_at TIMESTAMPTZ")
+            cur.execute("""
+                UPDATE flr_assignments SET last_interaction_at =
+                    GREATEST(reserved_at, COALESCE(last_saved_at, reserved_at), COALESCE(work_started_at, reserved_at))
+                WHERE last_interaction_at IS NULL
+            """)
+            cur.execute("ALTER TABLE flr_assignments ALTER COLUMN last_interaction_at SET DEFAULT NOW()")
+            cur.execute("ALTER TABLE flr_assignments ALTER COLUMN last_interaction_at SET NOT NULL")
             cur.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS flr_one_active_assignment_per_episode
                 ON flr_assignments (episode_id)
                 WHERE status IN ('reserved', 'in_progress', 'paused')
             """)
+            cur.execute("""
+                CREATE OR REPLACE FUNCTION flr_enforce_reservation_limit() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.status NOT IN ('reserved', 'in_progress', 'paused') THEN
+                        RETURN NEW;
+                    END IF;
+                    IF TG_OP = 'UPDATE' THEN
+                        IF OLD.user_id = NEW.user_id AND OLD.status IN ('reserved', 'in_progress', 'paused') THEN
+                            RETURN NEW;
+                        END IF;
+                    END IF;
+                    PERFORM 1 FROM users WHERE id = NEW.user_id FOR UPDATE;
+                    IF (SELECT COUNT(*) FROM flr_assignments
+                        WHERE user_id = NEW.user_id AND status IN ('reserved', 'in_progress', 'paused')
+                          AND id <> NEW.id) >= 3 THEN
+                        RAISE EXCEPTION 'Maximum of three active episode reservations'
+                            USING ERRCODE = '23514';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$
+            """)
+            cur.execute("DROP TRIGGER IF EXISTS flr_reservation_limit ON flr_assignments")
+            cur.execute("""
+                CREATE TRIGGER flr_reservation_limit BEFORE INSERT OR UPDATE OF user_id, status
+                ON flr_assignments FOR EACH ROW EXECUTE FUNCTION flr_enforce_reservation_limit()
+            """)
             cur.execute("CREATE INDEX IF NOT EXISTS flr_assignments_user_status_idx ON flr_assignments (user_id, status, reserved_at DESC)")
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS flr_active_interaction_idx ON flr_assignments (last_interaction_at)
+                WHERE status IN ('reserved', 'in_progress', 'paused')
+            """)
             cur.execute("CREATE INDEX IF NOT EXISTS flr_episodes_batch_state_idx ON flr_episodes (batch_id, state, id)")
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS flr_segments (
@@ -163,6 +203,20 @@ def init_db():
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     PRIMARY KEY (assignment_id, segment_id)
                 )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS flr_label_history (
+                    id BIGSERIAL PRIMARY KEY,
+                    assignment_id BIGINT NOT NULL REFERENCES flr_assignments(id) ON DELETE CASCADE,
+                    segment_id BIGINT NOT NULL REFERENCES flr_segments(id) ON DELETE CASCADE,
+                    previous_label VARCHAR(4000) NOT NULL,
+                    previous_accepted BOOLEAN NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS flr_label_history_lookup
+                ON flr_label_history (assignment_id, segment_id, id DESC)
             """)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS flr_problem_reports (
@@ -587,12 +641,27 @@ def admin_delete_user(email):
 
 
 
+def flr_expire_reservations(cur, user_id=None):
+    cur.execute("""
+        WITH stale AS (
+            SELECT id FROM flr_assignments
+            WHERE status IN ('reserved', 'in_progress', 'paused')
+              AND last_interaction_at <= NOW() - INTERVAL '12 hours'
+              AND (%s::integer IS NULL OR user_id = %s)
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE flr_assignments a SET status = 'expired', work_started_at = NULL
+        FROM stale WHERE a.id = stale.id
+    """, (user_id, user_id))
+
+
 @app.get("/api/flr/batches")
 @require_scoped_auth
 def flr_list_batches():
     user_id = request.scoped_user["id"]
     with db_transaction() as conn:
         with conn.cursor() as cur:
+            flr_expire_reservations(cur)
             cur.execute("""
                 SELECT b.id, b.batch_code, b.source_name, b.status, b.pay_cents,
                     (SELECT e.source_key FROM flr_episodes e
@@ -621,8 +690,10 @@ def flr_get_batch(batch_id):
     user_id = request.scoped_user["id"]
     with db_transaction() as conn:
         with conn.cursor() as cur:
+            flr_expire_reservations(cur)
             cur.execute("""
                 SELECT b.id, b.batch_code, b.source_name, b.status, b.pay_cents,
+                    (SELECT e.source_key FROM flr_episodes e WHERE e.batch_id = b.id ORDER BY e.id LIMIT 1) AS source_key,
                     (SELECT COUNT(*) FROM flr_episodes e
                      WHERE e.batch_id = b.id AND e.state = 'available'
                        AND NOT EXISTS (
@@ -650,12 +721,23 @@ def flr_reserve_episodes(batch_id):
         count = int(body.get("count", 1))
     except (TypeError, ValueError):
         return jsonify({"error": "count must be a number"}), 400
-    if count < 1 or count > 10:
-        return jsonify({"error": "count must be between 1 and 10"}), 400
+    if count < 1 or count > 3:
+        return jsonify({"error": "count must be between 1 and 3"}), 400
 
     reserved = []
     with db_transaction() as conn:
         with conn.cursor() as cur:
+            flr_expire_reservations(cur, user_id)
+            cur.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
+            cur.execute("""
+                SELECT COUNT(*) AS active FROM flr_assignments
+                WHERE user_id = %s AND status IN ('reserved', 'in_progress', 'paused')
+            """, (user_id,))
+            active = cur.fetchone()["active"]
+            if active + count > 3:
+                return jsonify({"error": "Maximum of three active episode reservations",
+                                "active_count": active, "reservation_limit": 3,
+                                "remaining": max(0, 3 - active)}), 409
             cur.execute("SELECT status, pay_cents FROM flr_batches WHERE id = %s FOR UPDATE", (batch_id,))
             batch = cur.fetchone()
             if not batch:
@@ -664,7 +746,7 @@ def flr_reserve_episodes(batch_id):
                 return jsonify({"error": "this batch is not accepting reservations"}), 409
 
             cur.execute("""
-                SELECT e.id
+                SELECT e.id, e.preview_url, e.original_url
                 FROM flr_episodes e
                 WHERE e.batch_id = %s AND e.state = 'available'
                   AND NOT EXISTS (
@@ -675,17 +757,33 @@ def flr_reserve_episodes(batch_id):
                 LIMIT %s
                 FOR UPDATE OF e SKIP LOCKED
             """, (batch_id, count))
-            episode_ids = [row["id"] for row in cur.fetchall()]
-            for episode_id in episode_ids:
+            available_episodes = cur.fetchall()
+            for episode in available_episodes:
+                episode_id = episode["id"]
                 cur.execute("""
                     INSERT INTO flr_assignments (episode_id, user_id, status, pay_cents)
                     VALUES (%s, %s, 'reserved', %s)
                     RETURNING id, episode_id, status, pay_cents, reserved_at
                 """, (episode_id, user_id, batch["pay_cents"]))
-                reserved.append(dict(cur.fetchone()))
+                new_assignment = dict(cur.fetchone())
+                cur.execute("""
+                    INSERT INTO flr_segment_reviews (assignment_id, segment_id, label_text, accepted, updated_at)
+                    SELECT %s, r.segment_id, r.label_text, r.accepted, NOW()
+                    FROM flr_segment_reviews r
+                    WHERE r.assignment_id = (
+                        SELECT id FROM flr_assignments
+                        WHERE episode_id = %s AND user_id = %s AND id <> %s
+                          AND status IN ('released', 'expired')
+                        ORDER BY reserved_at DESC, id DESC LIMIT 1
+                    )
+                    ON CONFLICT (assignment_id, segment_id) DO NOTHING
+                """, (new_assignment["id"], episode_id, user_id, new_assignment["id"]))
+                new_assignment.update(preview_url=episode["preview_url"], original_url=episode["original_url"])
+                reserved.append(new_assignment)
     if not reserved:
         return jsonify({"error": "no available episodes in this batch", "reserved": []}), 409
-    return jsonify({"reserved": reserved}), 201
+    return jsonify({"reserved": reserved, "active_count": active + len(reserved),
+                    "reservation_limit": 3, "remaining": max(0, 3 - active - len(reserved))}), 201
 
 
 @app.get("/api/flr/episodes")
@@ -694,9 +792,11 @@ def flr_list_my_episodes():
     user_id = request.scoped_user["id"]
     with db_transaction() as conn:
         with conn.cursor() as cur:
+            flr_expire_reservations(cur, user_id)
             cur.execute("""
                 SELECT a.id AS assignment_id, a.status, a.pay_cents, a.reserved_at,
                        a.last_saved_at, e.id AS episode_id, e.source_key, e.description, e.duration_ms,
+                       e.preview_url, e.original_url,
                        b.id AS batch_id, b.batch_code, b.source_name,
                        (SELECT COUNT(*) FROM flr_segments s WHERE s.episode_id = e.id) AS segment_count,
                        (SELECT COUNT(*) FROM flr_segment_reviews r
@@ -715,7 +815,9 @@ def flr_list_my_episodes():
                   AND released_at >= NOW() - INTERVAL '1 hour'
             """, (user_id,))
             release_used = cur.fetchone()["used"]
-    return jsonify({"episodes": episodes, "release_limit": 2, "release_used": release_used,
+    return jsonify({"episodes": episodes, "active_count": len(episodes),
+                    "reservation_limit": 3, "reservation_remaining": max(0, 3 - len(episodes)),
+                    "release_limit": 2, "release_used": release_used,
                     "release_remaining": max(0, 2 - release_used)})
 
 
@@ -725,6 +827,7 @@ def flr_get_assignment(assignment_id):
     user_id = request.scoped_user["id"]
     with db_transaction() as conn:
         with conn.cursor() as cur:
+            flr_expire_reservations(cur, user_id)
             cur.execute("""
                 SELECT a.id AS assignment_id, a.user_id, a.status AS assignment_status,
                        a.pay_cents, a.reserved_at, a.last_saved_at, a.elapsed_seconds,
@@ -739,28 +842,49 @@ def flr_get_assignment(assignment_id):
             assignment = cur.fetchone()
             if not assignment:
                 return jsonify({"error": "episode assignment not found"}), 404
-            if assignment["assignment_status"] in ("released", "expired"):
+            if assignment["assignment_status"] in ("released", "expired", "submitted"):
                 return jsonify({"error": "this assignment is no longer active"}), 409
             if assignment["assignment_status"] in ("reserved", "paused"):
                 cur.execute("""
                     UPDATE flr_assignments
-                    SET status = 'in_progress', work_started_at = NOW()
+                    SET status = 'in_progress', work_started_at = NOW(), last_interaction_at = NOW()
                     WHERE id = %s
                     RETURNING status
                 """, (assignment_id,))
                 assignment["assignment_status"] = cur.fetchone()["status"]
+            if assignment["assignment_status"] == "in_progress":
+                cur.execute("UPDATE flr_assignments SET last_interaction_at = NOW() WHERE id = %s", (assignment_id,))
             cur.execute("""
                 SELECT s.id, s.ordinal, s.start_ms, s.end_ms, s.original_label,
                        COALESCE(r.label_text, s.original_label) AS label_text,
-                       COALESCE(r.accepted, FALSE) AS accepted
+                       COALESCE(r.accepted, FALSE) AS accepted,
+                       EXISTS (SELECT 1 FROM flr_label_history h
+                               WHERE h.assignment_id = %s AND h.segment_id = s.id) AS has_undo
                 FROM flr_segments s
                 LEFT JOIN flr_segment_reviews r
                   ON r.segment_id = s.id AND r.assignment_id = %s
                 WHERE s.episode_id = %s
                 ORDER BY s.ordinal
-            """, (assignment_id, assignment["episode_id"]))
+            """, (assignment_id, assignment_id, assignment["episode_id"]))
             segments = [dict(row) for row in cur.fetchall()]
     return jsonify({"assignment": dict(assignment), "segments": segments})
+
+
+@app.post("/api/flr/assignments/<int:assignment_id>/touch")
+@require_scoped_auth
+def flr_touch_assignment(assignment_id):
+    user_id = request.scoped_user["id"]
+    with db_transaction() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE flr_assignments SET last_interaction_at = NOW()
+                WHERE id = %s AND user_id = %s AND status = 'in_progress'
+                  AND last_interaction_at > NOW() - INTERVAL '12 hours'
+                RETURNING id
+            """, (assignment_id, user_id))
+            if not cur.fetchone():
+                return jsonify({"error": "This episode reservation is no longer active"}), 409
+    return jsonify({"ok": True})
 
 
 @app.patch("/api/flr/assignments/<int:assignment_id>/progress")
@@ -774,6 +898,7 @@ def flr_save_progress(assignment_id):
 
     with db_transaction() as conn:
         with conn.cursor() as cur:
+            flr_expire_reservations(cur, request.scoped_user["id"])
             cur.execute("""
                 SELECT episode_id, status FROM flr_assignments
                 WHERE id = %s AND user_id = %s FOR UPDATE
@@ -783,7 +908,12 @@ def flr_save_progress(assignment_id):
                 return jsonify({"error": "episode assignment not found"}), 404
             if assignment["status"] not in ("reserved", "in_progress", "paused"):
                 return jsonify({"error": "this assignment cannot be edited"}), 409
-            cur.execute("SELECT id FROM flr_segments WHERE episode_id = %s", (assignment["episode_id"],))
+            try:
+                requested_ids = [int(item.get("segment_id")) for item in segments]
+            except (AttributeError, TypeError, ValueError):
+                return jsonify({"error": "each segment needs a valid segment_id"}), 400
+            cur.execute("SELECT id FROM flr_segments WHERE episode_id = %s AND id = ANY(%s::bigint[])",
+                        (assignment["episode_id"], requested_ids))
             valid_segment_ids = {row["id"] for row in cur.fetchall()}
             normalized_segments = []
             for item in segments:
@@ -801,21 +931,75 @@ def flr_save_progress(assignment_id):
                     return jsonify({"error": "accepted must be true or false"}), 400
                 normalized_segments.append((segment_id, label_text, accepted))
 
-            for segment_id, label_text, accepted in normalized_segments:
-                cur.execute("""
+            if len({item[0] for item in normalized_segments}) != len(normalized_segments):
+                return jsonify({"error": "duplicate segment ids"}), 400
+            changed_ids = []
+            if normalized_segments:
+                # Save one history entry per changed label, in a single database round trip.
+                execute_values(cur, """
+                    INSERT INTO flr_label_history (assignment_id, segment_id, previous_label, previous_accepted)
+                    SELECT v.assignment_id, v.segment_id, COALESCE(r.label_text, s.original_label), COALESCE(r.accepted, FALSE)
+                    FROM (VALUES %s) AS v(assignment_id, segment_id, label_text)
+                    JOIN flr_segments s ON s.id = v.segment_id
+                    LEFT JOIN flr_segment_reviews r ON r.segment_id = s.id AND r.assignment_id = v.assignment_id
+                    WHERE COALESCE(r.label_text, s.original_label) IS DISTINCT FROM v.label_text
+                    RETURNING flr_label_history.segment_id
+                """, [(assignment_id, sid, label) for sid, label, _ in normalized_segments],
+                    template="(%s::bigint, %s::bigint, %s::text)", page_size=1000)
+                changed_ids = [row["segment_id"] for row in cur.fetchall()]
+                execute_values(cur, """
                     INSERT INTO flr_segment_reviews (assignment_id, segment_id, label_text, accepted, updated_at)
-                    VALUES (%s, %s, %s, %s, NOW())
+                    VALUES %s
                     ON CONFLICT (assignment_id, segment_id) DO UPDATE
                     SET label_text = EXCLUDED.label_text, accepted = EXCLUDED.accepted, updated_at = NOW()
-                """, (assignment_id, segment_id, label_text, accepted))
+                """, [(assignment_id, sid, label, accepted) for sid, label, accepted in normalized_segments],
+                    template="(%s, %s, %s, %s, NOW())", page_size=1000)
             cur.execute("""
                 UPDATE flr_assignments
                 SET status = CASE WHEN status = 'reserved' THEN 'in_progress' ELSE status END,
-                    last_saved_at = NOW(),
+                    last_saved_at = NOW(), last_interaction_at = NOW(),
                     work_started_at = CASE WHEN status = 'paused' THEN NOW() ELSE work_started_at END
                 WHERE id = %s
             """, (assignment_id,))
-    return jsonify({"ok": True, "saved_at": datetime.now(timezone.utc).isoformat()})
+    return jsonify({"ok": True, "changed_segment_ids": changed_ids,
+                    "saved_at": datetime.now(timezone.utc).isoformat()})
+
+
+@app.post("/api/flr/assignments/<int:assignment_id>/segments/<int:segment_id>/undo")
+@require_scoped_auth
+def flr_undo_label(assignment_id, segment_id):
+    user_id = request.scoped_user["id"]
+    with db_transaction() as conn:
+        with conn.cursor() as cur:
+            flr_expire_reservations(cur, user_id)
+            cur.execute("""
+                SELECT id FROM flr_assignments WHERE id = %s AND user_id = %s
+                  AND status IN ('reserved', 'in_progress', 'paused') FOR UPDATE
+            """, (assignment_id, user_id))
+            if not cur.fetchone():
+                return jsonify({"error": "Active assignment not found"}), 404
+            cur.execute("""
+                SELECT id, previous_label, previous_accepted FROM flr_label_history
+                WHERE assignment_id = %s AND segment_id = %s ORDER BY id DESC LIMIT 1 FOR UPDATE
+            """, (assignment_id, segment_id))
+            history = cur.fetchone()
+            if not history:
+                return jsonify({"error": "No saved change to undo"}), 409
+            cur.execute("""
+                INSERT INTO flr_segment_reviews (assignment_id, segment_id, label_text, accepted)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (assignment_id, segment_id) DO UPDATE
+                SET label_text = EXCLUDED.label_text, accepted = EXCLUDED.accepted, updated_at = NOW()
+            """, (assignment_id, segment_id, history["previous_label"], history["previous_accepted"]))
+            cur.execute("DELETE FROM flr_label_history WHERE id = %s", (history["id"],))
+            cur.execute("""
+                UPDATE flr_assignments SET last_saved_at = NOW(), last_interaction_at = NOW() WHERE id = %s
+            """, (assignment_id,))
+            cur.execute("SELECT 1 FROM flr_label_history WHERE assignment_id = %s AND segment_id = %s LIMIT 1",
+                        (assignment_id, segment_id))
+            has_undo = bool(cur.fetchone())
+    return jsonify({"label_text": history["previous_label"], "accepted": history["previous_accepted"],
+                    "has_undo": has_undo})
 
 
 @app.post("/api/flr/assignments/<int:assignment_id>/pause")
@@ -823,9 +1007,10 @@ def flr_save_progress(assignment_id):
 def flr_pause_assignment(assignment_id):
     with db_transaction() as conn:
         with conn.cursor() as cur:
+            flr_expire_reservations(cur, request.scoped_user["id"])
             cur.execute("""
                 UPDATE flr_assignments
-                SET status = 'paused',
+                SET status = 'paused', last_interaction_at = NOW(),
                     elapsed_seconds = elapsed_seconds + CASE
                       WHEN work_started_at IS NULL THEN 0
                       ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - work_started_at)))::INTEGER)
@@ -845,6 +1030,7 @@ def flr_release_assignment(assignment_id):
     user_id = request.scoped_user["id"]
     with db_transaction() as conn:
         with conn.cursor() as cur:
+            flr_expire_reservations(cur, request.scoped_user["id"])
             cur.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
             cur.execute("""
                 SELECT COUNT(*) AS used FROM flr_assignments
@@ -876,6 +1062,7 @@ def flr_submit_assignment(assignment_id):
     user_id = request.scoped_user["id"]
     with db_transaction() as conn:
         with conn.cursor() as cur:
+            flr_expire_reservations(cur, request.scoped_user["id"])
             cur.execute("""
                 SELECT a.episode_id, a.status, a.pay_cents, a.elapsed_seconds,
                        a.work_started_at, e.duration_ms
